@@ -1,5 +1,7 @@
 # HTTP Server
 
+This is a super basic HTTP server to help me learn C++.
+
 ## Rough Todo List
 
 1. [x] Accept one connection and return hardcoded HTML
