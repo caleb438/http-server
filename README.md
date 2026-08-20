@@ -1,14 +1,14 @@
 # HTTP Server
 
-## Todo
+## Rough Todo List
 
 1. [x] Accept one connection and return hardcoded HTML
-2. [ ]  Properly read TCP stream
-3. [ ]  Parse HTTP request line
-4. [ ]  Parse HTTP headers
+2. [x]  Properly read TCP stream
+3. [x]  Parse HTTP request line
+4. [x]  Parse HTTP headers
 5. [x]  Handle multiple sequential connections
-6. [ ]  Serve files
-7. [ ]  Add 404 / 400 / 405 responses
+6. [x]  Serve files
+7. [x]  Add 404 / 400 / 405 responses
 8. [ ]  Add HEAD
 9. [ ]  Parse quesy strings
 10. [ ]  Write HTTP client
