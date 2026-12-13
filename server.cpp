@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <expected>
@@ -36,12 +37,6 @@ struct ServerConfig {
   std::filesystem::path document_root;
 };
 
-const ServerConfig config{
-    "127.0.0.1",
-    8080,
-    std::filesystem::current_path(),
-};
-
 std::string trimWhitespace(const std::string &input) {
   auto first = input.find_first_not_of(" \t\n\r");
   if (first == std::string::npos)
@@ -72,46 +67,53 @@ get_file(std::filesystem::path &file_path) {
 std::expected<HttpRequest, std::string>
 parse_request(const std::string &raw_request) {
   HttpRequest request{};
-  int position = 0;
-  if (raw_request.find(" ", position) == std::string::npos) {
-    return std::unexpected("400 Bad Request: Invalid header format");
+  std::size_t position = 0;
+  std::size_t space1 = raw_request.find(' ', position);
+  if (space1 == std::string::npos) {
+    return std::unexpected("400 Bad Request: Invalid request line");
   }
-  request.method =
-      raw_request.substr(position, raw_request.find(" ", position) - position);
-  position = raw_request.find(" ", position) + 1;
-  if (raw_request.find(" ", position) == std::string::npos) {
-    return std::unexpected("400 Bad Request: Invalid header format");
+  request.method = raw_request.substr(position, space1 - position);
+  position = space1 + 1;
+
+  std::size_t space2 = raw_request.find(' ', position);
+  if (space2 == std::string::npos) {
+    return std::unexpected("400 Bad Request: Invalid request line");
   }
 
-  request.target =
-      raw_request.substr(position, raw_request.find(" ", position) - position);
-  position = raw_request.find(" ", position) + 1;
-  if (raw_request.find(" ", position) == std::string::npos) {
-    return std::unexpected("400 Bad Request: Invalid header format");
+  request.target = raw_request.substr(position, space2 - position);
+  position = space2 + 1;
+
+  std::size_t line_end = raw_request.find("\r\n", position);
+  if (line_end == std::string::npos) {
+    return std::unexpected("400 Bad Request: Missing HTTP version");
   }
 
-  request.version = raw_request.substr(
-      position, raw_request.find("\r\n", position) - position);
-  position = raw_request.find("\r\n", position) + 2;
+  request.version = raw_request.substr(position, line_end - position);
+  position = line_end + 2;
   if (raw_request.find("\r\n", position) == std::string::npos) {
     return std::unexpected("400 Bad Request: Invalid header format");
   }
 
-  std::string line = raw_request.substr(
-      position, raw_request.find("\r\n", position) - position);
-  while (line != "") {
-    if (line.find(":") == std::string::npos) {
+  while (true) {
+    std::size_t next_crlf = raw_request.find("\r\n", position);
+    if (next_crlf == std::string::npos) {
+      return std::unexpected("400 Bad Request: Malformed header line");
+    }
+    std::string line = raw_request.substr(position, next_crlf - position);
+    position = next_crlf + 2;
+    if (line.empty()) {
+      break;
+    }
+    std::size_t colon = line.find(':');
+    if (colon == std::string::npos) {
       return std::unexpected("400 Bad Request: Invalid header format");
     }
-    std::string header_field = line.substr(0, line.find(":"));
-    if (header_field != trimWhitespace(header_field)) {
-      return std::unexpected("400 Bad Request: Invalid header format");
+    std::string header_field = line.substr(0, colon);
+    if (header_field.empty() || header_field != trimWhitespace(header_field)) {
+      return std::unexpected("400 Bad Request: Invalid header name");
     }
-    std::string value = trimWhitespace(line.substr(line.find(":") + 1));
+    std::string value = trimWhitespace(line.substr(colon + 1));
     request.headers.push_back({header_field, value});
-    position = raw_request.find("\r\n", position) + 2;
-    line = raw_request.substr(position,
-                              raw_request.find("\r\n", position) - position);
   }
   // TODO: Parse body for POST messages
 
@@ -127,54 +129,87 @@ std::string handle_client(int client_socket) {
     // Check max header size
     ssize_t bytes_received = recv(client_socket, buffer, sizeof(buffer), 0);
     if (bytes_received == 0) {
-      perror("Client closed connection");
+      std::cout << "Client closed connection" << std::endl;
       return "";
     }
     if (bytes_received < 0) {
-      perror("Error");
+      perror("recv");
       return "";
     }
-    if (request.size() + bytes_received > MAX_HEADER_SIZE) {
-      // TODO: Send 431 if header is too big
-      return "431 Request Header Fields Too Large";
+    if (request.size() + static_cast<std::size_t>(bytes_received) >
+        MAX_HEADER_SIZE) {
+      return "";
     }
 
     // Only writes amount of data recieved
-    request.append(buffer, bytes_received);
+    request.append(buffer, static_cast<std::size_t>(bytes_received));
   }
-  std::cout << request << std::endl;
   return request;
 }
 
 std::string serialize_response(HttpResponse response) {
   std::string serialized_response;
-  serialized_response +=
-      "HTTP/1.1 " + std::to_string(response.status_code) + " " +
-      response.status_text + "\r\n" +
-      "Content-Type: text/html; charset=UTF-8\r\n" +
-      "Content-Length: " + std::to_string(response.body.length()) +
-      "\r\n"
-      "Connection: close\r\n" +
-      "\r\n" + response.body;
+  serialized_response += "HTTP/1.1 " + std::to_string(response.status_code) +
+                         " " + response.status_text + "\r\n";
+  bool has_content_length = false;
+  bool has_connection = false;
+
+  for (const auto &[name, value] : response.headers) {
+    serialized_response += name + ": " + value + "\r\n";
+    if (name == "Content-Length") {
+      has_content_length = true;
+    }
+    if (name == "Connection") {
+      has_connection = true;
+    }
+  }
+
+  if (!has_content_length) {
+    serialized_response +=
+        "Content-Length: " + std::to_string(response.body.size()) + "\r\n";
+  }
+  if (!has_connection) {
+    serialized_response += "Connection: close\r\n";
+  }
+
+  serialized_response += "\r\n" + response.body;
 
   return serialized_response;
 }
 
+HttpResponse make_error_response(int code, const std::string &text,
+                                 const std::string &extra_header_name = "",
+                                 const std::string &extra_header_value = "") {
+  HttpResponse response;
+  response.status_code = code;
+  response.status_text = text;
+  response.body = "<html><body><h1>" + std::to_string(code) + " " + text +
+                  "</h1></body></html>";
+  response.headers.push_back({"Content-Type", "text/html; charset=UTF-8"});
+  response.headers.push_back(
+      {"Content-Length", std::to_string(response.body.size())});
+  if (!extra_header_name.empty()) {
+    response.headers.push_back({extra_header_name, extra_header_value});
+  }
+  response.headers.push_back({"Connection", "close"});
+  return response;
+}
+
 std::string get_content_type(const std::filesystem::path &path) {
   static const std::unordered_map<std::string, std::string> mime_types = {
-    {".html", "text/html"},
-    {".htm", "text/html"},
-    {".css", "text/css"},
-    {".js", "text/javascript"},
-    {".json", "application/json"},
-    {".txt", "text/plain"},
-    {".png", "image/png"},
-    {".jpg", "image/jpeg"},
-    {".jpeg", "image/jpeg"},
-    {".gif", "image/gif"},
-    {".svg", "image/svg+xml"},
-    {".ico", "image/x-icon"},
-    {".pdf", "application/pdf"},
+      {".html", "text/html; charset=UTF-8"},
+      {".htm", "text/html; charset=UTF-8"},
+      {".css", "text/css; charset=UTF-8"},
+      {".js", "text/javascript; charset=UTF-8"},
+      {".json", "application/json; charset=UTF-8"},
+      {".txt", "text/plain; charset=UTF-8"},
+      {".png", "image/png"},
+      {".jpg", "image/jpeg"},
+      {".jpeg", "image/jpeg"},
+      {".gif", "image/gif"},
+      {".svg", "image/svg+xml"},
+      {".ico", "image/x-icon"},
+      {".pdf", "application/pdf"},
   };
 
   std::string extension = path.extension().string();
@@ -186,86 +221,118 @@ std::string get_content_type(const std::filesystem::path &path) {
   return "application/octet-stream";
 }
 
-HttpResponse build_response(const HttpRequest &request) {
-  HttpResponse response;
-
+HttpResponse build_response(const HttpRequest &request,
+                            const ServerConfig &config) {
   // Send 405 Method Not Allowed
   if (request.method != "GET") {
-    response.status_code = 405;
-    response.status_text = "Method Not Allowed";
-    response.headers.push_back({"Content-Type", "text/html"});
-    response.headers.push_back({"Content-Length", "75"});
-    response.headers.push_back({"Allow", "GET"});
-    response.headers.push_back({"Connection", "close"});
-    response.body = "<html><body><h1>405 Method Not Allowed</h1></body></html>";
-    return response;
+    return make_error_response(405, "Method Not Allowed", "Allow", "GET");
   }
 
   // Turn URL into filesystem path
-  std::filesystem::path requested_path(request.target);
+  std::string target_str = request.target.string();
+  std::size_t query_pos = target_str.find('?');
+  if (query_pos != std::string::npos) {
+    target_str = target_str.substr(0, query_pos);
+  }
+  std::filesystem::path requested_path(target_str);
 
   // Prevent traversal
   // Send 403 Forbidden
   for (const auto &component : requested_path) {
     if (component == "..") {
-      response.status_code = 403;
-      response.status_text = "Forbidden";
-      response.headers.push_back({"Content-Type", "text/html"});
-      response.headers.push_back({"Content-Length", "68"});
-      response.headers.push_back({"Connection", "close"});
-      response.body = "<html><body><h1>403 Forbidden</h1></body></html>";
-      return response;
+      return make_error_response(403, "Forbidden");
     }
   }
 
   // Make / direct to index.html
-  if (requested_path == "/") {
+  if (requested_path == "/" || requested_path.empty()) {
     requested_path = "/index.html";
   }
 
   std::filesystem::path file_path =
       config.document_root / requested_path.relative_path();
 
-  if (!std::filesystem::is_regular_file(file_path)) {
+  if (!std::filesystem::exists(file_path) ||
+      !std::filesystem::is_regular_file(file_path)) {
     // Send 404 Not Found
-    response.status_code = 404;
-    response.status_text = "Not Found";
-    response.headers.push_back({"Content-Type", "text/html"});
-    response.headers.push_back({"Content-Length", "70"});
-    response.headers.push_back({"Connection", "close"});
-    response.body = "<html><body><h1>404 Not Found</h1></body></html>";
-    return response;
+    return make_error_response(404, "Not Found");
   }
 
   // Read file
   std::ifstream file(file_path, std::ios::binary);
 
-  if (!file) {
+  if (!file.is_open()) {
     // Send 404 Not Found
-    response.status_code = 404;
-    response.status_text = "Not Found";
-    response.headers.push_back({"Content-Type", "text/html"});
-    response.headers.push_back({"Content-Length", "70"});
-    response.headers.push_back({"Connection", "close"});
-    response.body = "<html><body><h1>404 Not Found</h1></body></html>";
-    return response;
+    return make_error_response(404, "Not Found");
   }
 
-  std::stringstream buffer;
+  std::ostringstream buffer;
   buffer << file.rdbuf();
   std::string file_contents = buffer.str();
+
+  HttpResponse response;
   response.status_code = 200;
   response.status_text = "OK";
   response.headers.push_back({"Content-Type", get_content_type(file_path)});
   response.headers.push_back(
-      {"Content-Length",
-       std::to_string(std::filesystem::file_size(file_path))});
+      {"Content-Length", std::to_string(file_contents.size())});
   response.headers.push_back({"Connection", "close"});
-  response.body = file_contents;
+  response.body = std::move(file_contents);
   return response;
 }
 
-int main() {
+bool send_all(int socket_fd, const std::string &data) {
+  std::size_t total_sent = 0;
+  while (total_sent < data.size()) {
+    ssize_t sent =
+        write(socket_fd, data.data() + total_sent, data.size() - total_sent);
+    if (sent < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      perror("write");
+      return false;
+    }
+    if (sent == 0) {
+      return false;
+    }
+    total_sent += static_cast<std::size_t>(sent);
+  }
+  return true;
+}
+
+ServerConfig parse_args(int argc, char *argv[]) {
+  ServerConfig config{
+      "127.0.0.1",
+      8080,
+      std::filesystem::current_path(),
+  };
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+
+    if (arg == "--root") {
+      if (i + 1 >= argc || std::string(argv[i + 1]).starts_with("--")) {
+        std::cerr << "Error: --root requires a directory path\n";
+        std::exit(1);
+      }
+      config.document_root = argv[++i];
+    } else if (arg.starts_with("--root=")) {
+      config.document_root = arg.substr(std::string("--root=").size());
+    } else if (arg == "--port") {
+      if (i + 1 >= argc || std::string(argv[i + 1]).starts_with("--")) {
+        std::cerr << "Error: --port requires a port number\n";
+        std::exit(1);
+      }
+      config.port = std::stoi(argv[++i]);
+    } else if (arg.starts_with("--port=")) {
+      config.port = std::stoi(arg.substr(std::string("--port=").size()));
+    }
+  }
+  return config;
+}
+
+int main(int argc, char *argv[]) {
+  ServerConfig config = parse_args(argc, argv);
   // Create socket
   // AF_INT: IPv4 protocol
   // SOCK_STREAM: TCP socket
@@ -280,7 +347,7 @@ int main() {
   sockaddr_in serverAddress{};
   serverAddress.sin_family = AF_INET;
   // htons(): converts port to network byte order
-  serverAddress.sin_port = htons(config.port);
+  serverAddress.sin_port = htons(static_cast<uint16_t>(config.port));
   serverAddress.sin_addr.s_addr = INADDR_ANY; // accept connections on any IP
 
   int opt = 1;
@@ -290,53 +357,48 @@ int main() {
   }
 
   // bind socket to address
-  int bind_result = bind(serverSocket, (struct sockaddr *)&serverAddress,
-                         sizeof(serverAddress));
-  if (bind_result == -1) {
+  if (bind(serverSocket, reinterpret_cast<struct sockaddr *>(&serverAddress),
+           sizeof(serverAddress)) == -1) {
     perror("bind");
+    close(serverSocket);
     return 1;
   }
 
-  int listen_result = listen(serverSocket, 5);
-  if (listen_result == -1) {
-    perror("result");
+  if (listen(serverSocket, 5) == -1) {
+    perror("listen");
+    close(serverSocket);
     return 1;
   }
 
-  std::cout << "Server running from: " << config.document_root << std::endl;
+  std::cout << "Server listening on port " << config.port
+            << " with root: " << config.document_root << std::endl;
 
   // ----------------------- MAIN LOOP -------------------------------
   while (true) {
     int clientSocket = accept(serverSocket, nullptr, nullptr);
     if (clientSocket == -1) {
-      perror("clientSocket");
-      return 1;
+      perror("accept");
+      continue;
     }
 
     // Read client request header and return as string
     // Close socket and continue if reading fails
     std::string request_string = handle_client(clientSocket);
-    if (request_string == "") {
+    if (request_string.empty()) {
       std::cout << "Could not read header" << std::endl;
       close(clientSocket);
       continue;
     }
 
     // Parse request header string into HttpRequest object
-    auto request = parse_request(request_string);
-    if (request) {
-      std::cout << "Successfully parsed header" << std::endl;
-    } else {
-      std::cout << "Error encountered: " << request.error() << std::endl;
-    }
-
-    // Create HttpResponse and pass request to be handled
-    HttpResponse response = build_response(*request);
+    auto parsed = parse_request(request_string);
+    HttpResponse response = parsed ? build_response(*parsed, config)
+                                   : make_error_response(400, "Bad Request");
 
     // Turn response into a string that is ready to be sent to client
     std::string http_response = serialize_response(response);
 
-    write(clientSocket, http_response.c_str(), http_response.length());
+    send_all(clientSocket, http_response);
 
     close(clientSocket);
   }
