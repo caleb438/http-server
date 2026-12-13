@@ -244,19 +244,24 @@ HttpResponse build_response(const HttpRequest &request,
     }
   }
 
-  // Make / direct to index.html
+    // Make / direct to index.html
   if (requested_path == "/" || requested_path.empty()) {
-    requested_path = "/index.html";
+    requested_path = "/web/index.html";
   }
 
-  std::filesystem::path file_path =
-      config.document_root / requested_path.relative_path();
+  std::filesystem::path rel_path = requested_path.relative_path();
+  std::filesystem::path file_path = config.document_root / rel_path;
 
-  if (!std::filesystem::exists(file_path) ||
-      !std::filesystem::is_regular_file(file_path)) {
-    // Send 404 Not Found
-    return make_error_response(404, "Not Found");
+  // Check web/ if not found at document_root
+  if (!std::filesystem::is_regular_file(file_path)) {
+    std::filesystem::path web_fallback = config.document_root / "web" / rel_path;
+    if (std::filesystem::is_regular_file(web_fallback)) {
+      file_path = web_fallback;
+    } else {
+      return make_error_response(404, "Not Found");
+    }
   }
+
 
   // Read file
   std::ifstream file(file_path, std::ios::binary);
